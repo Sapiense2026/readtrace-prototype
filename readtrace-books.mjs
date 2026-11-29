@@ -116,35 +116,44 @@ export function createBookProvider({ fetcher = fetch, parseXml, googleKey = "", 
       return format === "json" ? await response.json() : parseXml(await response.text());
     } finally { clearTimeout(timeout); signal?.removeEventListener("abort", cancel); }
   }
-  async function search({ query, field = "all", page = 1, order = "relevance", primaryFound = false, signal } = {}) {
+  async function search({ query, title = "", author = "", field = "all", page = 1, order = "relevance", primaryFound = false, signal, onProgress } = {}) {
+    title = String(title).normalize("NFKC").trim().slice(0, 160);
+    author = String(author).normalize("NFKC").trim().slice(0, 160);
+    if (title || author) { query = [title, author].filter(Boolean).join(" "); field = "all"; }
     query = String(query || "").normalize("NFKC").trim().slice(0, 160);
     if (!query) return { items: [], hasMore: false, warnings: [], sources: [] };
     page = Math.max(1, Math.min(50, Number(page) || 1));
     field = ["title", "author", "isbn"].includes(field) ? field : "all";
     const isbn = canonicalIsbn(query);
     if (field === "isbn" && !isbn) throw new Error("ISBNはチェック桁を含む10桁または13桁で入力してください。");
-    if (isbn) { field = "isbn"; query = isbn; }
-    const cacheKey = JSON.stringify([query, field, page, order]);
+    if (isbn) { field = "isbn"; query = isbn; title = ""; author = ""; }
+    const cacheKey = JSON.stringify([query, field, page, order, title, author]);
     if (cache.has(cacheKey) && cache.get(cacheKey).expires > Date.now()) return structuredClone(cache.get(cacheKey).value);
     const warnings = [], sources = [], lists = [];
     let hasMore = false;
     const japanese = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(query);
     async function primaryPage(requestedPage) {
       const result = { lists: [], sources: [], warnings: [], hasMore: false };
-      if (parseXml) {
+      const progress = () => {
+        const items = mergeBooks(...result.lists.filter(Boolean));
+        if (requestedPage === page && items.length) onProgress?.({ items, sources: result.sources.filter(Boolean), warnings: [...result.warnings], hasMore: false });
+      };
+      const ndl = async () => { if (parseXml) {
         try {
           const url = new URL("https://ndlsearch.ndl.go.jp/api/opensearch");
-          url.search = new URLSearchParams({ [field === "author" ? "creator" : field === "isbn" ? "isbn" : field === "title" ? "title" : "any"]: query, cnt: String(BOOK_PAGE_SIZE), idx: String((requestedPage - 1) * BOOK_PAGE_SIZE + 1), dpid: "iss-ndl-opac", mediatype: "books", ...(order === "newest" ? { from: `${new Date().getFullYear() - 1}-01-01` } : {}) }).toString();
+          url.search = new URLSearchParams({ ...(title || author ? { ...(title ? { title } : {}), ...(author ? { creator: author } : {}) } : { [field === "author" ? "creator" : field === "isbn" ? "isbn" : field === "title" ? "title" : "any"]: query }), cnt: String(BOOK_PAGE_SIZE), idx: String((requestedPage - 1) * BOOK_PAGE_SIZE + 1), dpid: "iss-ndl-opac", mediatype: "books", ...(order === "newest" ? { from: `${new Date().getFullYear() - 1}-01-01` } : {}) }).toString();
           const data = await request(url, "xml", signal);
           const channel = data.rss?.channel || {};
           const items = array(channel.item).map(normalizeNdl);
-          result.lists.push(items); result.sources.push("国立国会図書館サーチ");
+          result.lists[0] = items; result.sources[0] = "国立国会図書館サーチ";
           result.hasMore ||= requestedPage * BOOK_PAGE_SIZE < Number(scalar(channel.totalResults) || items.length);
+          progress();
         } catch (error) { if (signal?.aborted) throw error; result.warnings.push("国立国会図書館サーチに接続できませんでした。"); }
-      }
+      } };
+      const openLibrary = async () => {
       try {
       const url = new URL("https://openlibrary.org/search.json");
-      url.search = new URLSearchParams({ [field === "all" ? "q" : field]: query, page: String(requestedPage), limit: String(BOOK_PAGE_SIZE), lang: "ja", fields: "key,title,author_name,isbn,cover_i,publisher,first_publish_year,language,editions,first_sentence", ...(order === "newest" ? { sort: "new" } : {}) }).toString();
+      url.search = new URLSearchParams({ ...(title || author ? { ...(title ? { title } : {}), ...(author ? { author } : {}) } : { [field === "all" ? "q" : field]: query }), page: String(requestedPage), limit: String(BOOK_PAGE_SIZE), lang: "ja", fields: "key,title,author_name,isbn,cover_i,publisher,first_publish_year,language,editions,first_sentence", ...(order === "newest" ? { sort: "new" } : {}) }).toString();
       const job = openLibraryQueue.then(async () => {
         const delay = 1100 - (Date.now() - lastOpenLibrary);
         if (delay > 0) await pause(delay);
@@ -154,9 +163,14 @@ export function createBookProvider({ fetcher = fetch, parseXml, googleKey = "", 
       });
       openLibraryQueue = job.catch(() => {});
       const data = await job;
-      result.lists.push((data.docs || []).map(normalizeOpenLibrary)); result.sources.push("Open Library");
+      result.lists[1] = (data.docs || []).map(normalizeOpenLibrary); result.sources[1] = "Open Library";
       result.hasMore ||= requestedPage * BOOK_PAGE_SIZE < (data.numFound || data.num_found || 0);
+      progress();
       } catch (error) { if (signal?.aborted) throw error; result.warnings.push("Open Libraryに接続できませんでした。"); }
+      };
+      await Promise.all([ndl(), openLibrary()]);
+      result.lists = result.lists.filter(Boolean);
+      result.sources = result.sources.filter(Boolean);
       return result;
     }
     const primary = await primaryPage(page);
@@ -164,14 +178,15 @@ export function createBookProvider({ fetcher = fetch, parseXml, googleKey = "", 
     let missing = mergeBooks(...lists).length === 0;
     // An exhausted later page is not a failed search. Recheck page one using shared caches.
     if (missing && page > 1) {
-      const firstCached = cache.get(JSON.stringify([query,field,1,order]));
+      const firstCached = cache.get(JSON.stringify([query,field,1,order,title,author]));
       if (primaryFound || (firstCached?.expires > Date.now() && firstCached.value.primaryFound)) missing = false;
       else { const first = await primaryPage(1); missing = mergeBooks(...first.lists).length === 0; }
     }
     if (missing && Date.now() >= googleRetryAt) {
       try {
         const url = new URL("https://www.googleapis.com/books/v1/volumes");
-        url.search = new URLSearchParams({ q: `${{ title: "intitle:", author: "inauthor:", isbn: "isbn:" }[field] || ""}${query}`, startIndex: String((page - 1) * BOOK_PAGE_SIZE), maxResults: String(BOOK_PAGE_SIZE), printType: "books", orderBy: order === "newest" ? "newest" : "relevance", ...(japanese ? { langRestrict: "ja" } : {}), ...(googleKey ? { key: googleKey } : {}) }).toString();
+        const structured = [title ? `intitle:${JSON.stringify(title)}` : "", author ? `inauthor:${JSON.stringify(author)}` : ""].filter(Boolean).join(" ");
+        url.search = new URLSearchParams({ q: structured || `${{ title: "intitle:", author: "inauthor:", isbn: "isbn:" }[field] || ""}${query}`, startIndex: String((page - 1) * BOOK_PAGE_SIZE), maxResults: String(BOOK_PAGE_SIZE), printType: "books", orderBy: order === "newest" ? "newest" : "relevance", ...(japanese ? { langRestrict: "ja" } : {}), ...(googleKey ? { key: googleKey } : {}) }).toString();
         const data = await request(url, "json", signal);
         lists.push((data.items || []).map(normalizeGoogle)); sources.push("Google Books");
         hasMore ||= (page * BOOK_PAGE_SIZE) < (data.totalItems || 0);
@@ -244,13 +259,41 @@ export function createBookProvider({ fetcher = fetch, parseXml, googleKey = "", 
 export function resultCacheMs(value) {
   return Number.isFinite(value.cacheTtlSeconds) ? Math.max(0, Math.min(600, value.cacheTtlSeconds)) * 1000 : 600000;
 }
+export async function readCatalogStream(response, onProgress) {
+  const reader = response.body.getReader(), decoder = new TextDecoder();
+  let buffer = "", final, done = false;
+  const consume = line => {
+    if (!line.trim()) return;
+    const message = JSON.parse(line);
+    if (message.type === "error") throw new Error(message.error || "検索を完了できませんでした。");
+    if (!Array.isArray(message.result?.items)) throw new Error("検索結果を読み込めませんでした。");
+    if (message.type === "progress") onProgress?.(message.result);
+    if (message.type === "result") final = message.result;
+  };
+  try {
+    while (!done) {
+      const chunk = await reader.read();
+      done = chunk.done;
+      buffer += decoder.decode(chunk.value, { stream: !done });
+      if (buffer.length > 4_000_000) throw new Error("検索結果が大きすぎます。検索条件を絞ってください。");
+      let end;
+      while ((end = buffer.indexOf("\n")) >= 0) { consume(buffer.slice(0, end)); buffer = buffer.slice(end + 1); }
+    }
+    if (buffer.trim()) consume(buffer);
+    if (!final) throw new Error("検索が中断されました。もう一度お試しください。");
+    return final;
+  } finally {
+    if (!done) await reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+}
 export function createBookClient({ endpoint, publishableKey, getAccessToken = async () => "", fetcher = fetch } = {}) {
   const direct = createBookProvider({ fetcher, parseXml: typeof DOMParser !== "undefined" ? parseBrowserXml : undefined });
   const cache = new Map();
   const primaryRoutes = new Map();
   return { async search(options) {
-    const { signal, ...parameters } = options;
-    const routeKey = JSON.stringify([parameters.query,parameters.field || "all",parameters.order || "relevance"]);
+    const { signal, onProgress, ...parameters } = options;
+    const routeKey = JSON.stringify([parameters.query,parameters.field || "all",parameters.order || "relevance",parameters.title || "",parameters.author || ""]);
     if (parameters.type !== "movie" && Number(parameters.page) > 1 && primaryRoutes.get(routeKey)) parameters.primaryFound = true;
     const key = JSON.stringify(parameters);
     if (cache.get(key)?.expires > Date.now()) {
@@ -261,14 +304,14 @@ export function createBookClient({ endpoint, publishableKey, getAccessToken = as
     if (endpoint) {
       const token = await getAccessToken();
       let response;
-      try { response = await fetcher(endpoint, { method: "POST", headers: { "Content-Type": "application/json", apikey: publishableKey, ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(parameters), signal }); }
+      try { response = await fetcher(endpoint, { method: "POST", headers: { "Content-Type": "application/json", ...(onProgress && parameters.type !== "movie" ? { Accept: "application/x-ndjson" } : {}), apikey: publishableKey, ...(token ? { Authorization: `Bearer ${token}` } : {}) }, body: JSON.stringify(parameters), signal }); }
       catch (error) { if (signal?.aborted) throw error; throw new Error("検索サービスに接続できません。接続を確認して再試行してください。"); }
-      const result = await response.json();
+      const result = response.ok && response.headers?.get("content-type")?.includes("application/x-ndjson") ? await readCatalogStream(response, onProgress) : await response.json();
       if (!response.ok) { const error = new Error(result.error || "書誌検索に接続できません。"); error.status = response.status; error.retryAfter = Number(response.headers?.get("retry-after")) || 0; throw error; }
       if (!Array.isArray(result.items)) throw new Error("検索結果を読み込めませんでした。再試行してください。");
       value = result;
     }
-    if (!value) value = options.type === "movie" ? await direct.movies({ ...parameters, signal }) : await direct.search({ ...parameters, signal });
+    if (!value) value = options.type === "movie" ? await direct.movies({ ...parameters, signal }) : await direct.search({ ...parameters, signal, onProgress });
     if (parameters.type !== "movie") {
       if (value.primaryFound) primaryRoutes.set(routeKey,true);
       else if (!parameters.page || parameters.page === 1) primaryRoutes.delete(routeKey);

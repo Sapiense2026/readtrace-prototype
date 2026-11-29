@@ -1,4 +1,8 @@
 export const IMPRESSION_LIMIT = 20;
+export function completionState(record) {
+  if (record.status !== "done") return "";
+  return record.impression?.trim() || record.review?.trim() ? "recorded" : "pending";
+}
 export const AXES = [
   { key: "immersion", label: "没入感", book: "どれだけ夢中で読めたか", movie: "どれだけ物語に引き込まれたか" },
   { key: "originality", label: "独創性", book: "視点や発想に驚きがあったか", movie: "視点や発想に驚きがあったか" },
