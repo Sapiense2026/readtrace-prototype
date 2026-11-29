@@ -19,6 +19,7 @@ try {
   await page.goto(url.href);
   await page.getByText("デモを試す", { exact: true }).click();
   await page.locator('[data-action="login"][data-id="shiori"]').click();
+  await page.locator('#status-all').click();
   const surface = page.locator(".orbit-canvas");
   const selected = () => surface.getAttribute("data-selected-id");
   await surface.waitFor();

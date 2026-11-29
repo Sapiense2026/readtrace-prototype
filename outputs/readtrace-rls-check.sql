@@ -36,11 +36,10 @@ begin
     update public.readtrace_records set user_id='11111111-1111-4111-8111-111111111111' where id='cccccccc-cccc-4ccc-8ccc-cccccccccccc';
   exception when insufficient_privilege then denied = true; end;
   if not denied then raise exception 'Owner transfer allowed'; end if;
-  denied = false;
-  begin
-    insert into public.readtrace_records(work,status,visibility) values('{"id":"no-rating","type":"book","title":"Invalid completion"}','done','private');
-  exception when check_violation then denied = true; end;
-  if not denied then raise exception 'Completion with neither impression nor legacy rating allowed'; end if;
+  insert into public.readtrace_records(work,status,visibility)
+  values('{"id":"pending-review","type":"book","title":"Pending review fixture"}','done','private');
+  if not exists (select 1 from public.readtrace_records where work->>'id'='pending-review' and rating is null and impression is null and review='')
+  then raise exception 'Completion pending its review could not be saved'; end if;
   denied = false;
   begin
     insert into public.readtrace_comments(record_id,text) values('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','Not allowed');

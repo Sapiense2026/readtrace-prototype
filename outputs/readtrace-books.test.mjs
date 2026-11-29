@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { canonicalIsbn, workIdentity, normalizeGoogle, normalizeOpenLibrary, normalizeNdl, normalizeMovie, mergeBooks, createBookProvider, createBookClient } from "./readtrace-books.mjs";
+import { canonicalIsbn, workIdentity, normalizeGoogle, normalizeOpenLibrary, normalizeNdl, normalizeMovie, mergeBooks, createBookProvider, createBookClient, readCatalogStream } from "./readtrace-books.mjs";
 const response = (body, status = 200) => ({ ok: status === 200, status, json: async () => body });
 const google = { id: "volume-1", volumeInfo: { title: "こころ", authors: ["夏目漱石"], industryIdentifiers: [{ identifier: "9784101010137" }], imageLinks: { thumbnail: "http://books.google.com/cover.jpg" }, publisher: "新潮社", publishedDate: "2004-03", description: "<p>心の物語</p>" } };
 test("ISBN-10 and ISBN-13 use one validated canonical identity", () => {
@@ -63,6 +63,67 @@ test("Google is requested only after both primary providers return no usable boo
   const result=await provider.search({query:'English rare title'});
   assert.equal(result.items[0].id,'google:volume-1');
   assert.deepEqual(hosts,['ndlsearch.ndl.go.jp','openlibrary.org','www.googleapis.com']);
+});
+
+test("primary requests start in parallel instead of waiting for the NDL response", async () => {
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  let openLibraryStarted = false;
+  const provider = createBookProvider({ parseXml: JSON.parse, fetcher: async url => {
+    if (url.hostname === "ndlsearch.ndl.go.jp") {
+      await gate;
+      return { ok: true, text: async () => JSON.stringify({ rss: { channel: { item: [{ title: "Parallel", identifier: "9784101010137" }] } } }) };
+    }
+    openLibraryStarted = true;
+    release();
+    return response({ docs: [{ key: "/works/parallel", title: "Parallel" }], numFound: 1 });
+  } });
+  const result = await provider.search({ query: "Parallel" });
+  assert.equal(openLibraryStarted, true);
+  assert.equal(result.items.length, 2);
+});
+
+test("separate title and author fields constrain both primary providers and cache identities", async () => {
+  const urls = [];
+  const provider = createBookProvider({ parseXml: JSON.parse, pause: async () => {}, fetcher: async url => {
+    urls.push(url);
+    return url.hostname === "ndlsearch.ndl.go.jp"
+      ? { ok: true, text: async () => JSON.stringify({ rss: { channel: { item: [{ title: "こころ", creator: "夏目漱石" }] } } }) }
+      : response({ docs: [], numFound: 0 });
+  } });
+  await provider.search({ title: "こころ", author: "夏目漱石" });
+  assert.equal(urls[0].searchParams.get("title"), "こころ");
+  assert.equal(urls[0].searchParams.get("creator"), "夏目漱石");
+  assert.equal(urls[1].searchParams.get("title"), "こころ");
+  assert.equal(urls[1].searchParams.get("author"), "夏目漱石");
+  await provider.search({ title: "こころ", author: "夏目漱石" });
+  assert.equal(urls.length, 2);
+  await provider.search({ query: "こころ 夏目漱石" });
+  assert.equal(urls.length, 4);
+});
+
+test("stream client decodes split Japanese characters and returns only the final cacheable result", async () => {
+  const items = [{ id: "a", type: "book", title: "こころ" }];
+  const bytes = new TextEncoder().encode([
+    JSON.stringify({ type: "progress", result: { items, sources: ["Open Library"] } }),
+    JSON.stringify({ type: "result", result: { items, sources: ["Open Library"], cacheTtlSeconds: 0 } }),
+    "",
+  ].join("\n"));
+  const chunks = new ReadableStream({ start(controller) {
+    for (let i = 0; i < bytes.length; i += 7) controller.enqueue(bytes.slice(i, i + 7));
+    controller.close();
+  } });
+  const progress = [];
+  const result = await readCatalogStream(new Response(chunks), value => progress.push(value));
+  assert.equal(progress[0].items[0].title, "こころ");
+  assert.equal(result.cacheTtlSeconds, 0);
+});
+
+test("interrupted and error streams reject instead of caching partial results as success", async () => {
+  const progress = JSON.stringify({ type: "progress", result: { items: [], sources: [] } }) + "\n";
+  await assert.rejects(readCatalogStream(new Response(progress), () => {}), /中断/);
+  const error = JSON.stringify({ type: "error", error: "一部の検索先に接続できません" }) + "\n";
+  await assert.rejects(readCatalogStream(new Response(error)), /接続/);
 });
 
 test("one failed primary does not trigger Google if the other has books",async()=>{

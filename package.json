@@ -6,6 +6,7 @@
   "scripts": {
     "start": "node outputs/reading-prototype-server.mjs",
     "package:books-function": "node scripts/package-readtrace-function.mjs",
+    "pretest": "node scripts/package-readtrace-function.mjs",
     "test": "node --test outputs/*.test.mjs"
   }
 }

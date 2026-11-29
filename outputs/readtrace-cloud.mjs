@@ -1,6 +1,6 @@
-import { validateRecord, visibleTo, socialRecord } from "./readtrace-store.mjs?v=shelf-notes-1";
+import { validateRecord, visibleTo, socialRecord } from "./readtrace-store.mjs?v=status-shelves-1";
 import { canonicalIsbn, safeImage, workIdentity } from "./readtrace-books.mjs";
-import { readAxes } from "./readtrace-record.mjs";
+import { readAxes } from "./readtrace-record.mjs?v=status-shelves-1";
 
 export function profileFor(identity) {
   const name = String(identity.user_metadata?.full_name || identity.user_metadata?.name || "読書家").trim().slice(0, 60) || "読書家";
@@ -110,10 +110,10 @@ export function createCloudStore(client, identity, { onChange = () => {}, onSync
       data.likes = [...data.likes.filter(([, id]) => !ids.has(id)), ...social.likes];
       data.comments = [...data.comments.filter((c) => !ids.has(c.recordId)), ...social.comments];
     },
-    async save(record, viewer, { preserveLegacy = false } = {}) {
+    async save(record, viewer) {
       assertOwner(viewer);
       const existing = data.records.find((r) => r.id === record.id);
-      const error = validateRecord(record, { previous: existing, preserveLegacy }); if (error) throw new Error(error);
+      const error = validateRecord(record); if (error) throw new Error(error);
       if (record.id && !existing) throw new Error("この記録は別の端末で削除されたか、読み込めなくなりました。棚を更新してください。");
       if (existing && existing.userId !== viewer) throw new Error("この記録は編集できません。");
       if (!existing && data.records.some((r) => r.userId === viewer && workIdentity(r.work) === workIdentity(record.work))) throw new Error("この作品はすでに棚にあります。");
@@ -164,7 +164,7 @@ export function createCloudStore(client, identity, { onChange = () => {}, onSync
       const errors = [];
       for (const record of records) {
         if (data.records.some((r) => r.userId === ownId && workIdentity(r.work) === workIdentity(record.work))) { skipped++; continue; }
-        try { await store.save({ ...record, id: undefined }, ownId, { preserveLegacy: true }); imported++; }
+        try { await store.save({ ...record, id: undefined }, ownId); imported++; }
         catch (error) { errors.push(`${record.work?.title || "作品"}: ${error.message}`); }
       }
       return { imported, skipped, errors };

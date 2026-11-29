@@ -21,6 +21,10 @@ async function readInput(request) {
   const bytes = new Uint8Array(size); let offset = 0;
   for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
   const input = JSON.parse(new TextDecoder().decode(bytes));
+  if (input && typeof input === "object") {
+    for (const key of ["title", "author"]) if (input[key] !== undefined && (typeof input[key] !== "string" || input[key].length > 160)) throw new CatalogError("タイトル・著者名は160文字以内で入力してください。", 400, 0);
+    if (input.title?.trim() || input.author?.trim()) input.query = [input.title?.trim(), input.author?.trim()].filter(Boolean).join(" ");
+  }
   if (!input || typeof input.query !== "string" || !input.query.trim() || input.query.length > 160) throw new CatalogError("検索語は1〜160文字で入力してください。", 400, 0);
   const type = input.type || "book", field = input.field || "all", order = input.order || "relevance";
   if (!["book", "movie"].includes(type) || !["all", "title", "author", "isbn"].includes(field) || !["relevance", "newest"].includes(order)) throw new CatalogError("検索条件を確認してください。", 400, 0);
@@ -28,7 +32,7 @@ async function readInput(request) {
   if (type === "book" && field === "isbn" && !canonicalIsbn(query)) throw new CatalogError("ISBNはチェック桁を含む10桁または13桁で入力してください。", 400, 0);
   const page = input.page === undefined ? 1 : Number(input.page);
   if (!Number.isInteger(page) || page < 1 || page > 20) throw new CatalogError("検索は1〜20ページの範囲でご利用ください。", 400, 0);
-  return { type, query, field, order, page, primaryFound: input.primaryFound === true };
+  return { type, query, field, order, page, ...(type === "book" ? { title: input.title || "", author: input.author || "" } : {}), primaryFound: input.primaryFound === true };
 }
 
 export function createCatalogHandler({ url, serviceKey, clientKey, googleKey, parseXml, fetcher = fetch, rpc = createCatalogRpc({ url, serviceKey, fetcher }) }) {
@@ -65,9 +69,25 @@ export function createCatalogHandler({ url, serviceKey, clientKey, googleKey, pa
       if (!gate.allowed) throw new CatalogError(gate.kind === "day" ? "24時間の検索利用枠に達しました。時間をおいてご利用ください。登録済みの棚は引き続き使えます。" : "検索が集中しています。1分ほど待って再検索してください。", 429, gate.retryAfter);
       const transport = createCatalogTransport({ rpc, fetcher, pending });
       const provider = createBookProvider({ googleKey, parseXml, fetcher: transport.fetch, cacheMs: 0 });
+      const resultFor = result => ({ ...result, hasMore: input.type === "book" && input.page === 20 ? false : result.hasMore, cacheTtlSeconds: Math.min(600, transport.stats.ttl), cache: { hits: transport.stats.hits, misses: transport.stats.misses, blocked: transport.stats.blocked, googleTtl: transport.stats.googleTtl } });
+      if (input.type === "book" && request.headers.get("accept")?.includes("application/x-ndjson")) {
+        const encoder = new TextEncoder();
+        let cancelled = false;
+        const stream = new ReadableStream({
+          async start(controller) {
+            const send = message => { if (!cancelled) controller.enqueue(encoder.encode(JSON.stringify(message) + "\n")); };
+            try {
+              const result = await provider.search({ ...input, onProgress: result => send({ type: "progress", result }) });
+              send({ type: "result", result: resultFor(result) });
+            } catch { send({ type: "error", error: "検索先との接続が中断されました。表示済みの本は選択できます。" }); }
+            finally { if (!cancelled) controller.close(); }
+          },
+          cancel() { cancelled = true; },
+        });
+        return new Response(stream, { headers: { ...headers, "Content-Type": "application/x-ndjson; charset=utf-8", "X-Content-Type-Options": "nosniff" } });
+      }
       const result = input.type === "movie" ? await provider.movies(input) : await provider.search(input);
-      if (input.type === "book" && input.page === 20) result.hasMore = false;
-      return reply({ ...result, cacheTtlSeconds: Math.min(600, transport.stats.ttl), cache: { hits: transport.stats.hits, misses: transport.stats.misses, blocked: transport.stats.blocked, googleTtl: transport.stats.googleTtl } });
+      return reply(resultFor(result));
     } catch (error) {
       const status = error instanceof SyntaxError ? 400 : error instanceof CatalogError ? error.status : 502;
       return reply({ error: error instanceof SyntaxError ? "検索条件を確認してください。" : error instanceof CatalogError ? error.message : "書誌データを取得できませんでした。再検索するか、手入力で追加してください。", code: status === 429 ? "SEARCH_RATE_LIMITED" : "SEARCH_UNAVAILABLE" }, status, error.retryAfter ? { "Retry-After": String(error.retryAfter) } : {});

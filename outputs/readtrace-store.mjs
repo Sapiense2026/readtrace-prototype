@@ -1,6 +1,6 @@
 import { seedData } from "./readtrace-data.mjs?v=shelf-notes-1";
 import { workIdentity } from "./readtrace-books.mjs";
-import { AXES, impressionError, isHalfStar, readAxes } from "./readtrace-record.mjs";
+import { AXES, impressionError, isHalfStar, readAxes } from "./readtrace-record.mjs?v=status-shelves-1";
 export const STORAGE_KEY = "readtrace:books-films:v2";
 export const SESSION_KEY = "readtrace:demo-session:v2";
 export const labels = {
@@ -13,7 +13,7 @@ export const visibleTo = (record, userId) =>
   );
 export const socialRecord = (record) =>
   record?.visibility === "public" && record.status === "done";
-export function validateRecord(record, { previous, preserveLegacy = false } = {}) {
+export function validateRecord(record) {
   if (!["book", "movie"].includes(record.work?.type))
     return "作品の種別を選んでください。";
   if (!record.work?.title?.trim()) return "タイトルを入力してください。";
@@ -25,9 +25,7 @@ export function validateRecord(record, { previous, preserveLegacy = false } = {}
     typeof record.axisRatings !== "object" || Array.isArray(record.axisRatings) ||
     Object.entries(record.axisRatings).some(([key, value]) => !AXES.some(axis => axis.key === key) || !isHalfStar(value))
   )) return "各項目の評価は0.5〜5点から選んでください。";
-  const legacy = (previous?.status === "done" && previous.impression == null)
-    || (preserveLegacy && record.impression == null && isHalfStar(record.rating));
-  const error = impressionError(record.impression, record.status === "done" && !legacy);
+  const error = impressionError(record.impression, false);
   if (error) return error;
   for (const value of [record.startedAt, record.completedAt]) {
     if (value && (!/^\d{4}-\d{2}-\d{2}$/.test(value) || Number.isNaN(Date.parse(value)) || new Date(value).toISOString().slice(0, 10) !== value)) return "日付を確認してください。";
@@ -71,7 +69,7 @@ export function createStore(storage, { key = STORAGE_KEY, seed = seedData } = {}
       const existing = data.records.find((r) => r.id === record.id);
       if (existing && existing.userId !== viewer)
         throw new Error("この記録は編集できません。");
-      const error = validateRecord(record, { previous: existing });
+      const error = validateRecord(record);
       if (error) throw new Error(error);
       if (
         record.work.id &&

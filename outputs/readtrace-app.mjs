@@ -4,14 +4,14 @@ import {
   SESSION_KEY,
   labels,
   socialRecord,
-} from "./readtrace-store.mjs?v=shelf-notes-1";
+} from "./readtrace-store.mjs?v=status-shelves-1";
 import { createCoverOrbit } from "./readtrace-orbit.mjs?v=shelf-notes-1";
 import { authConfig } from "./readtrace-config.mjs";
 import { createAuth, emptyAccountData } from "./readtrace-auth.mjs";
-import { createBookClient, discoverySections, mergeBooks, workIdentity, canonicalIsbn, resultCacheMs } from "./readtrace-books.mjs?v=primary-stars-1";
+import { createBookClient, discoverySections, mergeBooks, workIdentity, canonicalIsbn, resultCacheMs } from "./readtrace-books.mjs?v=status-search-1";
 import { ratingPicker, syncRatingPicker } from "./readtrace-rating.mjs?v=shelf-notes-1";
-import { createCloudStore } from "./readtrace-cloud.mjs?v=shelf-notes-1";
-import { AXES, IMPRESSION_LIMIT, impressionLength, impressionError, impressionState, ratingSummary, readAxes, localDate, completionLabel } from "./readtrace-record.mjs";
+import { createCloudStore } from "./readtrace-cloud.mjs?v=status-shelves-1";
+import { AXES, IMPRESSION_LIMIT, impressionLength, impressionError, impressionState, ratingSummary, readAxes, localDate, completionLabel, completionState } from "./readtrace-record.mjs?v=status-shelves-1";
 
 import { sameWork, rankRecommendations, recommendationQuery } from "./readtrace-recommend.mjs";
 
@@ -24,7 +24,7 @@ guestStore.persist();
 let store = demoStore;
 let viewer = "";
 let authState = { ready: false, configured: false, user: null, busy: false, error: "" };
-let view = { type: "book", filter: "all", query: "", sort: "added" };
+let view = { type: "book", filter: /^#\/(?:user|share)\//.test(location.hash) ? "all" : "want", completion: "pending", query: "", sort: "added" };
 let searchType = "book",
   searchQuery = "",
   editing = null,
@@ -38,11 +38,13 @@ let orbitController = null;
 const revealed = new Set();
 const revealedImpressions = new Set();
 const composingImpressions = new WeakSet();
+const pendingStatusChanges = new Set();
 const books = createBookClient({ endpoint: `${authConfig.url}/functions/v1/readtrace-books`, publishableKey: authConfig.publishableKey, getAccessToken: async () => (await auth.client?.auth.getSession())?.data?.session?.access_token || "" });
 const works = new Map(catalog.map((work) => [work.id, work]));
 const discoveryCache = new Map();
 let recommendationState = null;
 const pendingRecommendations = new Set();
+let searchAuthor = "";
 let searchField = "all", searchOrder = "relevance", searchPage = 1, searchResults = [], searchMore = false;
 let searchController, searchTimer, searchVersion = 0, discoveryObserver;
 let discoveryQueue = Promise.resolve();
@@ -112,7 +114,7 @@ function setSession(id) {
   id
     ? localStorage.setItem(SESSION_KEY, id)
     : localStorage.removeItem(SESSION_KEY);
-  view = { type: "book", filter: "all", query: "", sort: "added" };
+  view = { type: "book", filter: "want", completion: "pending", query: "", sort: "added" };
   recommendationState = null;
   revealed.clear();
   revealedImpressions.clear();
@@ -285,11 +287,50 @@ function card(r) {
       <h3 class="card-title">${esc(r.work.title)}</h3>
       <p class="creator">${esc(r.work.creator || "著者・監督未設定")}</p>
       <div class="card-meta">${statusBadge(r)}${r.review ? `<span class="review-marker" title="${r.spoiler ? 'ネタバレを含む感想あり' : '感想あり'}">${icon(r.spoiler ? 'eye-off' : 'message-square-text')}</span>` : ''}</div>
-      ${recordRating(r, { showUnrated: r.status === "done" })}
+      ${recordRating(r, { showUnrated: r.status === "done" })}${r.status === "done" ? `<span class="completion-badge ${completionState(r)}">${completionState(r) === "pending" ? "感想未記録" : "記録済み"}</span>` : ""}
       ${impression(r, { reveal: false })}
     </a>
+    ${r.userId === viewer ? `<div class="card-status-control">${statusControl(r)}</div>` : ""}
+    ${r.userId === viewer && completionState(r) === "pending" ? action("edit", icon("notebook-pen") + "感想を書く", `data-id="${r.id}"`, "text-btn review-queue-action") : ""}
     ${r.userId === viewer ? action('edit', icon('ellipsis'), `data-id="${r.id}" aria-label="${esc(r.work.title)}の記録を編集" title="記録を編集"`, 'card-edit icon-btn') : ''}
   </article>`;
+}
+function statusControl(record) {
+  const next = record.status === "want" ? record.work.type === "book" ? "reading" : "watching" : ["reading", "watching"].includes(record.status) ? "done" : "";
+  const text = next === "done" ? record.work.type === "book" ? "読了にする" : "鑑賞済みにする" : record.work.type === "book" ? "読み始める" : "観始める";
+  const pending = pendingStatusChanges.has(record.id);
+  return `${next ? action("advance-status", icon(next === "done" ? "check" : "play") + text, `data-id="${record.id}" data-status="${next}" ${pending ? "disabled" : ""}`, "btn shelf-advance") : ""}
+    <label class="status-control"><span class="sr-only">${esc(record.work.title)}の状態</span><select data-record-status="${record.id}" ${pending ? 'disabled aria-busy="true"' : ""}>${Object.entries(labels[record.work.type]).map(([key,label]) => `<option value="${key}" ${key === record.status ? "selected" : ""}>${label}</option>`).join("")}</select></label>`;
+}
+async function changeRecordStatus(id, status, control) {
+  const current = store, requester = viewer, version = accountVersion;
+  const record = current.get(id, requester);
+  if (!record || record.userId !== requester || !labels[record.work.type][status] || pendingStatusChanges.has(id)) return;
+  pendingStatusChanges.add(id);
+  control.disabled = true;
+  const sameAccount = () => current === store && requester === viewer && version === accountVersion;
+  try {
+    await current.save({
+      ...record, status,
+      startedAt: ["reading", "watching"].includes(status) ? record.startedAt || (record.completedAt ? "" : localDate()) : record.startedAt,
+      completedAt: status === "done" ? record.completedAt || localDate() : record.completedAt,
+    }, requester);
+    if (sameAccount()) {
+      view.filter = status;
+      view.completion = completionState({ ...record, status }) || "pending";
+      view.query = ""; view.ratingFilter = "all"; view.addedAfter = "";
+      shelfSelection.set(JSON.stringify([viewer, viewer, record.work.type, "", status]), record.id);
+      render();
+      toast(`${labels[record.work.type][status]}に変更しました`);
+    }
+  } catch (error) {
+    if (sameAccount()) { if (control.matches("select")) control.value = record.status; toast(error.message); }
+  } finally {
+    pendingStatusChanges.delete(id);
+    if (sameAccount()) document.querySelectorAll('[data-record-status],[data-action="advance-status"]').forEach(node => {
+      if ((node.dataset.recordStatus || node.dataset.id) === id) { node.disabled = false; node.removeAttribute("aria-busy"); }
+    });
+  }
 }
 function shelfContext() {
   const p = route().split("/");
@@ -317,6 +358,7 @@ function filteredRecords() {
   let records = shelfRecords().filter(
     (r) =>
       (view.filter === "all" || r.status === view.filter) &&
+      (route() !== "/shelf" || view.filter !== "done" || completionState(r) === view.completion) &&
       (!view.ratingFilter || view.ratingFilter === "all" || (view.ratingFilter === "unrated" ? ratingSummary(r).average === null && ratingSummary(r).legacy === null : view.ratingFilter === "legacy" ? ratingSummary(r).legacy !== null : (ratingSummary(r).average ?? 0) >= Number(view.ratingFilter))) &&
       (!view.addedAfter || new Date(r.createdAt) >= new Date(`${view.addedAfter}T00:00:00`)) &&
       `${r.work.title} ${r.work.creator}`
@@ -341,11 +383,14 @@ function renderShelfGrid() {
   orbitController = null;
   const records = filteredRecords(), c = shelfContext();
   const grid = $("#shelf-grid"), own = route() === "/shelf";
+  const wishlist = own && view.filter === "want";
+  grid.classList.toggle("wishlist-grid", wishlist);
+  const layout = wishlist ? "grid" : shelfView;
   const isBook = c.type === "book";
   const first = own && !shelfRecords().length;
   const filtersActive = view.filter !== "all" || view.query || view.addedAfter || (view.ratingFilter && view.ratingFilter !== "all");
   $("#shelf-options")?.setAttribute("aria-label", filtersActive ? "棚の絞り込み・並べ替え（適用中）" : "棚の絞り込み・並べ替え");
-  document.querySelectorAll('[data-action="shelf-view"]').forEach(button => button.setAttribute('aria-pressed', button.dataset.view === shelfView));
+  document.querySelectorAll('[data-action="shelf-view"]').forEach(button => button.setAttribute('aria-pressed', button.dataset.view === layout));
   $(".shelf-orbit")?.remove();
   grid.hidden = false;
   grid.innerHTML = "";
@@ -357,7 +402,7 @@ function renderShelfGrid() {
         "",
         filtersActive ? action("reset-shelf-filters", "絞り込みを解除") : "",
       );
-  } else if (shelfView === "grid" || !own) {
+  } else if (layout === "grid" || !own || view.filter === "done" && view.completion === "pending") {
     grid.innerHTML = records.map(card).join("");
   } else {
     const key = selectionKey();
@@ -383,14 +428,16 @@ function renderShelfGrid() {
           <h2><a href="#/record/${record.id}">${esc(record.work.title)}</a></h2>
           ${impression(record, { showMissing: true })}
           <div class="orbit-meta">${statusBadge(record)}${recordRating(record, { showUnrated: record.status === "done" })}${completionDate(record)}${record.visibility === 'private' ? '<span class="badge">'+icon('lock-keyhole')+'非公開</span>' : ''}</div>
-          <div class="orbit-actions"><a class="btn" href="#/record/${record.id}">記録を見る ${icon('arrow-right')}</a>${action('edit', icon('pencil') + '記録を編集', `data-id="${record.id}"`)}</div>`;
+          <div class="orbit-actions">${statusControl(record)}<a class="btn" href="#/record/${record.id}">記録を見る ${icon('arrow-right')}</a>${action('edit', icon('pencil') + '記録を編集', `data-id="${record.id}"`)}</div>`;
         icons();
       },
     });
     orbitIntroduced = true;
     orbitController.pause(modal.open);
   }
-  $("#result-count").textContent = `${records.length}作品`;
+  const unit = c.type === "book" ? "冊" : "本";
+  $("#result-count").textContent = `${records.length}${unit}`;
+  if ($("#shelf-visible-count")) $("#shelf-visible-count").textContent = `${records.length}${unit}`;
   hydrateRecommendations();
   icons();
 }
@@ -426,20 +473,27 @@ function shelfScreen() {
   const share = action('share-shelf', icon('share-2'), 'aria-label="棚を共有" title="棚を共有"', 'icon-btn shelf-share');
   const heading = own ? '<h1 class="sr-only">自分の棚</h1>' : `
     <section class="profile-head"><span class="avatar large" style="--avatar:${owner.color}">${esc(owner.initial)}</span><div class="profile-copy"><h1>${esc(owner.name)}</h1><p>${esc(owner.bio || "この人の本と映画の記録。")}</p><div class="profile-count"><span><strong>${all.length}</strong>公開作品</span><span><strong>${store.data.follows.filter(([a])=>a===owner.id).length}</strong>フォロー</span><span><strong>${store.data.follows.filter(([,b])=>b===owner.id).length}</strong>フォロワー</span></div></div><div class="profile-actions">${owner.id!==viewer?followButton(owner.id):''}${share}</div></section>`;
-  const tabs = `<div class="media-toolbar"><div class="tabs" role="tablist" aria-label="棚の種別">${['book','movie'].map(type=>`<button class="tab" role="tab" id="tab-${type}" aria-selected="${c.type===type}" aria-controls="shelf-panel" data-action="shelf-type" data-type="${type}">${icon(type==='book'?'book-open':'clapperboard')}${type==='book'?'本の棚':'映画の棚'}<small>${counts[type]}</small></button>`).join('')}</div>${own ? `<div class="shelf-view-switch" role="group" aria-label="棚の表示方法">
+  const want = own && view.filter === "want";
+  const tabs = `<div class="media-toolbar"><div class="tabs" role="tablist" aria-label="棚の種別">${['book','movie'].map(type=>`<button class="tab" role="tab" id="tab-${type}" aria-selected="${c.type===type}" tabindex="${c.type===type ? 0 : -1}" aria-controls="shelf-panel" data-action="shelf-type" data-type="${type}">${icon(type==='book'?'book-open':'clapperboard')}${type==='book'?'本の棚':'映画の棚'}<small>${counts[type]}</small></button>`).join('')}</div>${own && !want ? `<div class="shelf-view-switch" role="group" aria-label="棚の表示方法">
     ${action('shelf-view', icon('box'), 'data-view="orbit" aria-label="回転する棚" title="回転する棚"', 'icon-btn')}
     ${action('shelf-view', icon('layout-grid'), 'data-view="grid" aria-label="一覧表示" title="一覧表示"', 'icon-btn')}
   </div>` : ""}</div>`;
-  const want = own && view.filter === "want";
-  const filters = ['all',...Object.keys(labels[c.type])].filter(s=>!c.shared||s==='all'||s===c.shared).map(s=>`<button class="filter" aria-pressed="${view.filter===s}" data-action="filter" data-filter="${s}">${s==='all'?'すべて':labels[c.type][s]}<small>${shelfRecords().filter(r=>s==='all'||r.status===s).length}</small></button>`).join('');
+  const filters = [...Object.keys(labels[c.type]),'all'].filter(s=>!c.shared||s==='all'||s===c.shared).map(s=>`<button class="status-tab ${s === "all" ? "status-all" : ""}" role="tab" id="status-${s}" aria-selected="${view.filter===s}" tabindex="${view.filter===s ? 0 : -1}" aria-controls="status-panel" data-action="filter" data-filter="${s}">
+    ${icon(s === "want" ? "bookmark" : s === "done" ? "circle-check" : s === "all" ? "library" : c.type === "book" ? "book-open-text" : "play")}
+    <span>${s==='all'?'すべて':labels[c.type][s]}</span><small>${shelfRecords().filter(r=>s==='all'||r.status===s).length}</small>
+  </button>`).join('');
+  const completed = own && view.filter === "done";
+  const sectionCounts = Object.fromEntries(["pending", "recorded"].map(key => [key, shelfRecords().filter(record => completionState(record) === key).length]));
+  const title = want ? c.type === "book" ? "読みたい本" : "観たい映画" : completed ? view.completion === "pending" ? "感想未記録" : "記録済み" : labels[c.type][view.filter] || "すべての作品";
   return `${c.shared?`<div class="shared-label">${icon('link')} ${esc(owner.name)}さんの${c.type==='book'?'本':'映画'}の棚 · ${labels[c.type][c.shared]}リスト</div>`:''}${heading}${tabs}
     <section id="shelf-panel" role="tabpanel" aria-labelledby="tab-${c.type}">
-      <div class="shelf-tools compact-shelf-tools"><div class="filters" aria-label="状態で絞り込み">${filters}</div>
-        <div class="shelf-utility">${action("shelf-options", icon("list-filter"), 'id="shelf-options" aria-label="棚の絞り込み・並べ替え" title="絞り込み・並べ替え"', "icon-btn")}${own ? share : ""}</div>
-      </div>
-      ${want ? `<h2 class="want-heading">保存した「${labels[c.type].want}」</h2>` : ""}
-      <div class="shelf-grid" id="shelf-grid"></div>
-      ${want ? `<section class="recommendations" aria-labelledby="recommend-title"><div class="section-heading"><h2 id="recommend-title">おすすめ候補</h2></div><div id="recommend-list" aria-busy="true"></div></section>` : ""}
+      <div class="shelf-tools status-toolbar"><div class="status-tabs" role="tablist" aria-label="状態で絞り込み">${filters}</div></div>
+      <section id="status-panel" role="tabpanel" aria-labelledby="status-${view.filter}" tabindex="0">
+        ${completed ? `<div class="completion-sections" role="group" aria-label="読了記録の分類">${Object.entries({pending:"感想未記録",recorded:"記録済み"}).map(([key,label])=>action("completion-section", label + `<small>${sectionCounts[key]}</small>`, `data-section="${key}" aria-pressed="${view.completion===key}"`, "completion-section")).join("")}</div>` : ""}
+        <div class="shelf-section-head"><div><h2>${title}</h2><span id="shelf-visible-count"></span></div><div class="shelf-utility">${action("shelf-options", icon("list-filter"), 'id="shelf-options" aria-label="棚の絞り込み・並べ替え" title="絞り込み・並べ替え"', "icon-btn")}${own ? share + action("add", icon("plus") + (c.type === "book" ? "本を追加" : "映画を追加"), "", "btn primary shelf-add") : ""}</div></div>
+        <div class="shelf-grid" id="shelf-grid"></div>
+      </section>
+      ${want ? `<details class="recommendations" id="wishlist-recommendations"><summary>${icon("compass")}おすすめ候補を探す${icon("chevron-down")}</summary><section aria-labelledby="recommend-title"><h2 id="recommend-title" class="sr-only">おすすめ候補</h2><div id="recommend-list" aria-busy="true"></div></section></details>` : ""}
       <footer class="shelf-footer"><span id="result-count"></span><span>ReadTrace <span class="footer-dot">·</span> 本と映画、その余韻を。</span></footer>
     </section>`;
 }
@@ -562,7 +616,7 @@ function render() {
 }
 window.addEventListener("hashchange", async () => {
   recommendationState = null;
-  view.filter = "all";
+  if (/^\/(?:user|share)\//.test(route())) view.filter = "all";
   view.query = "";
   revealed.clear();
   revealedImpressions.clear();
@@ -584,20 +638,31 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden && st
 function openSearch(reset = true) {
   if (reset) {
     searchType = view.type;
-    searchQuery = "";
-    searchField = "all";
-    searchOrder = "relevance";
+    searchQuery = ""; searchAuthor = "";
+    searchField = "all"; searchOrder = "relevance";
   }
   searchController?.abort();
   clearTimeout(searchTimer);
   searchVersion++;
-  showModal(
-    "作品を探す",
-    `<div class="search-type" role="group" aria-label="検索する作品の種別">${["book", "movie"].map((t) => action("search-type", icon(t === "book" ? "book-open" : "clapperboard") + (t === "book" ? "本を探す" : "映画を探す"), `data-type="${t}" aria-pressed="${searchType === t}"`, searchType === t ? "btn active" : "btn")).join("")}</div>${searchType === "book" ? `<label class="search-field-label">検索対象<select id="catalog-field"><option value="all" ${searchField === "all" ? "selected" : ""}>書名・著者・ISBN</option><option value="title" ${searchField === "title" ? "selected" : ""}>書名</option><option value="author" ${searchField === "author" ? "selected" : ""}>著者</option><option value="isbn" ${searchField === "isbn" ? "selected" : ""}>ISBN</option></select></label>` : ""}<label class="catalog-input">${icon("search")}<input id="catalog-search" type="search" placeholder="${searchType === "book" ? "書名・著者名・ISBN" : "映画のタイトル・監督"}" aria-label="作品を検索" value="${esc(searchQuery)}" autocomplete="off" maxlength="160"></label><p class="catalog-info" id="catalog-info" role="status"></p><div class="catalog-results" id="catalog-results"></div><div id="catalog-pagination"></div><div class="manual-link"><span>見つからない作品も、自分の棚へ。</span>${action("manual", "手入力で追加 " + icon("arrow-right"), "", "text-btn")}</div>`,
-  );
+  const structured = searchType === "book" && !["isbn", "keyword"].includes(searchField);
+  showModal("作品を探す", `<div class="search-type" role="group" aria-label="検索する作品の種別">${["book","movie"].map(t => action("search-type", icon(t === "book" ? "book-open" : "clapperboard") + (t === "book" ? "本を探す" : "映画を探す"), `data-type="${t}" aria-pressed="${searchType === t}"`, searchType === t ? "btn active" : "btn")).join("")}</div>
+    ${searchType === "book" ? `<label class="search-field-label">検索方法<select id="catalog-field"><option value="all" ${structured ? "selected" : ""}>タイトル・著者</option><option value="isbn" ${searchField === "isbn" ? "selected" : ""}>ISBN</option><option value="keyword" ${searchField === "keyword" ? "selected" : ""}>キーワード</option></select></label>` : ""}
+    <form id="catalog-search-form" class="catalog-search-form"><div class="catalog-search-fields">
+      <label>${structured ? "タイトル" : searchType === "movie" ? "映画名・監督" : searchField === "isbn" ? "ISBN" : "キーワード"}
+        <input id="catalog-search" type="search" aria-label="${structured ? "タイトル" : "作品を検索"}" placeholder="${structured ? "例：こころ" : searchField === "isbn" ? "978..." : "作品を検索"}" value="${esc(searchQuery)}" autocomplete="off" maxlength="160">
+      </label>
+      ${structured ? `<label>著者名<input id="catalog-author" type="search" placeholder="例：夏目漱石" value="${esc(searchAuthor)}" autocomplete="off" maxlength="160"></label>` : ""}
+    </div><button type="submit" class="btn primary">${icon("search")}検索</button></form>
+    <p class="catalog-info" id="catalog-info" role="status"></p><div class="catalog-results" id="catalog-results"></div><div id="catalog-pagination"></div>
+    <div class="manual-link">${action("manual", "手入力で追加 " + icon("arrow-right"), "", "text-btn")}</div>`);
   void renderCatalog();
   modal.dataset.media = searchType;
   $("#catalog-search").focus();
+}
+function catalogParameters() {
+  const structured = searchType === "book" && !["isbn", "keyword"].includes(searchField);
+  const title = structured ? searchQuery.trim() : "", author = structured ? searchAuthor.trim() : "";
+  return { query: structured ? [title, author].filter(Boolean).join(" ") : searchQuery.trim(), ...(structured ? { title, author } : {}), field: searchField === "isbn" ? "isbn" : "all" };
 }
 const skeletons = (count = 5) => `<div class="search-skeleton" aria-label="検索中">${Array.from({ length: count }, () => '<div class="skeleton-item"><span></span><i></i></div>').join("")}</div>`;
 function catalogRows() {
@@ -608,26 +673,42 @@ async function renderCatalog(append = false) {
   searchController = new AbortController();
   const version = ++searchVersion, type = searchType;
   if (!$("#catalog-results")) return;
+  const parameters = catalogParameters();
+  if (!parameters.query) {
+    searchPage = 1; searchResults = [];
+    $("#catalog-info").textContent = "";
+    $("#catalog-results").innerHTML = "";
+    $("#catalog-pagination").innerHTML = "";
+    return;
+  }
   if (!append) { searchPage = 1; searchResults = []; $("#catalog-results").innerHTML = skeletons(); }
   $("#catalog-info").textContent = "作品を探しています…";
   $("#catalog-pagination").innerHTML = "";
   try {
     let result;
-    if (type === "book") result = await books.search({ query: searchQuery.trim() || "小説", field: searchField, order: searchOrder, page: searchPage, signal: searchController.signal });
-    else result = await books.search({ type: "movie", query: searchQuery.trim() || "映画", signal: searchController.signal });
+    const previous = append ? [...searchResults] : [];
+    if (type === "book") result = await books.search({ ...parameters, order: searchOrder, page: searchPage, signal: searchController.signal, onProgress(partial) {
+      if (version !== searchVersion || !$("#catalog-results")) return;
+      searchResults = mergeBooks(previous, partial.items);
+      searchResults.forEach(work => works.set(work.id, work));
+      catalogRows();
+      $("#catalog-info").textContent = `${searchResults.length}件 / ${partial.sources.join("・")}・検索中…`;
+      icons();
+    } });
+    else result = await books.search({ type: "movie", query: parameters.query, signal: searchController.signal });
     if (version !== searchVersion || !$("#catalog-results")) return;
-    searchResults = mergeBooks(append ? searchResults : [], result.items);
+    searchResults = mergeBooks(previous, result.items);
     searchMore = result.hasMore;
     searchResults.forEach((w) => works.set(w.id, w));
     $("#catalog-info").textContent = `${searchResults.length}件 / ${result.sources.join("・")}${result.warnings.length ? `。${result.warnings.join(" ")}` : ""}`;
     if (searchResults.length) catalogRows();
-    else $("#catalog-results").innerHTML = empty("作品が見つかりません", `「${esc(searchQuery)}」を引き継いで手入力できます。`, action("manual", "このタイトルで手入力", "", "btn primary"));
+    else $("#catalog-results").innerHTML = empty("作品が見つかりません", `「${esc(parameters.query)}」を引き継いで手入力できます。`, action("manual", "このタイトルで手入力", "", "btn primary"));
     if (searchMore) $("#catalog-pagination").innerHTML = action("search-more", icon("plus") + "さらに読み込む", "", "btn load-more");
     icons();
   } catch (error) {
     if (version !== searchVersion || !$("#catalog-results")) return;
     $("#catalog-info").textContent = "";
-    if (!append) $("#catalog-results").innerHTML = "";
+    if (!append && !searchResults.length) $("#catalog-results").innerHTML = "";
     $("#catalog-pagination").innerHTML = `<div class="error" role="alert">${esc(error.message)}</div>${action("search-retry", icon("refresh-cw") + "再検索")}`;
     if (append) searchPage--;
     icons();
@@ -650,7 +731,7 @@ function recommendButton(work, saved = store.visible(viewer, viewer).some(r => s
 }
 function hydrateRecommendations() {
   const target = $("#recommend-list");
-  if (!target) return;
+  if (!target || !$("#wishlist-recommendations")?.open) return;
   const type = view.type;
   const records = store.visible(viewer, viewer);
   const visit = recommendationVisit(type);
@@ -711,13 +792,13 @@ function hydrateDiscovery() {
   }), { rootMargin: "180px" });
   document.querySelectorAll("[data-discovery]").forEach((node) => discoveryObserver.observe(node));
 }
-function openEditor(work, record = null, manual = false, initialStatus = "done") {
+function openEditor(work, record = null, manual = false, initialStatus = "want") {
   editing = { work: { ...work }, record, manual, dateInitialized: record?.status === "done" || Boolean(record?.completedAt) };
   const r = record || { status: initialStatus, visibility: "public" };
   const values = readAxes(r.axisRatings);
   const unknown = r.status === "done" && !r.completedAt && Boolean(record);
-  const completed = r.completedAt || (!record ? localDate() : "");
-  if (!record) editing.dateInitialized = true;
+  const completed = r.completedAt || (!record && r.status === "done" ? localDate() : "");
+  if (!record && r.status === "done") editing.dateInitialized = true;
   showModal(
     record ? "記録を編集" : manual ? "作品を手入力" : "自分の棚に追加",
     `<form id="record-form" novalidate>
@@ -725,7 +806,7 @@ function openEditor(work, record = null, manual = false, initialStatus = "done")
       <div class="record-fields">
         <label>状態<select name="status" id="edit-status">${Object.entries(labels[work.type]).map(([key,label]) => `<option value="${key}" ${r.status === key ? "selected" : ""}>${label}</option>`).join("")}</select></label>
         <div class="completion-fields" id="completion-fields" ${r.status !== "done" ? "hidden" : ""}>
-          <label for="impression">この作品を一言でいうと？</label>
+          <label for="impression">この作品を一言でいうと？ <span class="muted">任意</span></label>
           <input id="impression" name="impression" type="text" value="${esc(r.impression)}" aria-describedby="impression-counter impression-error" autocomplete="off" enterkeyhint="done">
           <div class="impression-hint"><span>20文字以内</span><output id="impression-counter" for="impression"></output></div>
           <p class="error" id="impression-error" aria-live="polite" hidden></p>
@@ -748,14 +829,12 @@ function openEditor(work, record = null, manual = false, initialStatus = "done")
   syncEditorStatus();
   updateAxisSummary();
 }
-function needsImpression() {
-  return $("#edit-status").value === "done" && !(editing.record?.status === "done" && editing.record.impression == null);
-}
-function updateImpression(checkRequired = false) {
+
+function updateImpression() {
   const field = $("#impression");
   const count = impressionLength(field.value.trim());
   $("#impression-counter").textContent = `${count} / ${IMPRESSION_LIMIT}`;
-  const error = impressionError(field.value, checkRequired && needsImpression());
+  const error = impressionError(field.value, false);
   const note = $("#impression-error");
   note.textContent = error;
   note.hidden = !error;
@@ -765,7 +844,7 @@ function updateImpression(checkRequired = false) {
 function syncEditorStatus() {
   const done = $("#edit-status").value === "done";
   $("#completion-fields").hidden = !done;
-  $("#impression").required = needsImpression();
+  $("#impression").required = false;
   const type = editing.work.type;
   $("#completed-label").textContent = type === "book" ? "読了日" : "鑑賞日";
   $("#started-label").textContent = type === "book" ? "読書開始日" : "鑑賞開始日";
@@ -791,7 +870,7 @@ function updateAxis(row, value) {
   clear.disabled = value === null;
   updateAxisSummary();
 }
-function selectWork(work, initialStatus = "done") {
+function selectWork(work, initialStatus = "want") {
   if (!work) return;
   const existing = store
     .visible(viewer, viewer)
@@ -984,7 +1063,7 @@ document.addEventListener("click", async (event) => {
     }
     else if (a === "discover-more") {
       const section = discoverySections.find((s) => s.id === b.dataset.section);
-      view.type = "book"; searchType = "book"; searchField = "all"; searchOrder = section.order || "relevance"; searchQuery = section.query; openSearch(false);
+      view.type = "book"; searchType = "book"; searchAuthor = ""; searchField = "keyword"; searchOrder = section.order || "relevance"; searchQuery = section.query; openSearch(false);
     }
     else if (a === "discover-retry") { discoveryCache.delete(b.dataset.section); render(); }
     else if (a === "search-more") { searchPage++; void renderCatalog(true); }
@@ -1002,7 +1081,7 @@ document.addEventListener("click", async (event) => {
       const c = shelfContext();
       if (view.type !== b.dataset.type) recommendationState = null;
       view.type = b.dataset.type;
-      view.filter = "all";
+      view.filter = route() === "/shelf" ? "want" : "all";
       view.query = "";
       view.ratingFilter = "all";
       view.addedAfter = "";
@@ -1011,9 +1090,18 @@ document.addEventListener("click", async (event) => {
     } else if (a === "filter") {
       if (view.filter !== b.dataset.filter) recommendationState = null;
       view.filter = b.dataset.filter;
+      if (view.filter === "done") {
+        view.completion = shelfRecords().some(record => completionState(record) === "pending") ? "pending" : "recorded";
+      }
       render();
+      $(`#status-${view.filter}`)?.focus({ preventScroll: true });
+    } else if (a === "completion-section") {
+      view.completion = b.dataset.section;
+      render();
+      $(`[data-action="completion-section"][data-section="${view.completion}"]`)?.focus({ preventScroll: true });
     } else if (a === "search-type") {
       searchType = b.dataset.type;
+      searchAuthor = "";
       openSearch(false);
     } else if (a === "manual")
       openEditor(
@@ -1021,14 +1109,15 @@ document.addEventListener("click", async (event) => {
           id: crypto.randomUUID(),
           type: searchType,
           title: searchQuery,
-          creator: "",
+          creator: searchType === "book" ? searchAuthor : "",
           image: "",
         },
         null,
         true,
-        route() === "/shelf" && view.filter === "want" ? "want" : "done",
+        "want",
       );
-    else if (a === "select-work") selectWork(works.get(id), route() === "/shelf" && view.filter === "want" ? "want" : "done");
+    else if (a === "select-work") selectWork(works.get(id));
+    else if (a === "advance-status") await changeRecordStatus(id, b.dataset.status, b);
     else if (a === "save-record" && b.form) await saveForm(b.form, b);
     else if (a === "clear-axis") updateAxis(b.closest("[data-axis]"), null);
     else if (a === "reveal-impression" && store.get(id, viewer)) {
@@ -1103,12 +1192,14 @@ document.addEventListener("input", (event) => {
     view.query = target.value;
     renderShelfGrid();
   }
-  if (target.id === "catalog-search") {
-    searchQuery = target.value;
+  if (["catalog-search", "catalog-author"].includes(target.id)) {
+    if (target.id === "catalog-author") searchAuthor = target.value;
+    else searchQuery = target.value;
     searchController?.abort();
     searchVersion++;
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => void renderCatalog(), 450);
+    if (event.isComposing || composingImpressions.has(target)) return;
+    searchTimer = setTimeout(() => void renderCatalog(), 300);
   }
   if (target.id === "people-search") {
     let shown = 0;
@@ -1119,18 +1210,25 @@ document.addEventListener("input", (event) => {
     $("#people-empty").hidden = shown !== 0;
   }
 });
+document.addEventListener("toggle", (event) => {
+  if (event.target.id === "wishlist-recommendations" && event.target.open) hydrateRecommendations();
+}, true);
 document.addEventListener("compositionstart", (event) => {
-  if (event.target.id === "impression") composingImpressions.add(event.target);
+  if (["impression", "catalog-search", "catalog-author"].includes(event.target.id)) composingImpressions.add(event.target);
 });
 document.addEventListener("compositionend", (event) => {
-  if (event.target.id !== "impression") return;
   composingImpressions.delete(event.target);
-  updateImpression();
+  if (event.target.id === "impression") updateImpression();
+  if (["catalog-search", "catalog-author"].includes(event.target.id)) {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => void renderCatalog(), 300);
+  }
 });
 document.addEventListener("change", (event) => {
+  if (event.target.matches("[data-record-status]")) void changeRecordStatus(event.target.dataset.recordStatus, event.target.value, event.target);
   if (event.target.id === "rating-filter") { view.ratingFilter = event.target.value; renderShelfGrid(); }
   if (event.target.id === "added-after") { view.addedAfter = event.target.value; renderShelfGrid(); }
-  if (event.target.id === "catalog-field") { searchField = event.target.value; void renderCatalog(); }
+  if (event.target.id === "catalog-field") { searchField = event.target.value; searchAuthor = ""; openSearch(false); }
   if (event.target.id === "shelf-sort") {
     view.sort = event.target.value;
     renderShelfGrid();
@@ -1152,6 +1250,13 @@ document.addEventListener("change", (event) => {
 });
 document.addEventListener("submit", (event) => {
   const form = event.target;
+  if (form.id === "catalog-search-form") {
+    event.preventDefault();
+    if ([...form.querySelectorAll("input")].some(field => composingImpressions.has(field))) return;
+    clearTimeout(searchTimer);
+    void renderCatalog();
+    return;
+  }
   if (
     !["register-form", "record-form", "comment-form", "goal-form", "import-form"].includes(
       form.id,
@@ -1182,7 +1287,7 @@ async function saveForm(form, submitter) {
     }
     if (form.id === "record-form") {
       $("#record-error").textContent = "";
-      if (data.get("status") === "done" && updateImpression(true)) { $("#impression").focus(); return; }
+      if (data.get("status") === "done" && updateImpression()) { $("#impression").focus(); return; }
       if (data.get("status") === "done" && !data.has("dateUnknown") && !data.get("completedAt")) {
         throw new Error("日付を入力するか、日付不明を選んでください。");
       }
@@ -1221,11 +1326,12 @@ async function saveForm(form, submitter) {
       );
       if (!sameForm()) return;
       view.type = r.work.type;
-      view.filter = "all";
+      view.filter = r.status;
+      view.completion = completionState(r) || "pending";
       view.query = "";
       view.ratingFilter = "all";
       view.addedAfter = "";
-      shelfSelection.set(JSON.stringify([viewer, viewer, r.work.type, "", "all"]), r.id);
+      shelfSelection.set(JSON.stringify([viewer, viewer, r.work.type, "", r.status]), r.id);
       closeModal();
       navigate("/shelf");
       window.scrollTo(0, 0);
@@ -1274,11 +1380,13 @@ async function saveForm(form, submitter) {
 }
 document.addEventListener("keydown", (event) => {
   if (
-    event.target.matches(".tab") &&
+    event.target.matches('[role="tab"]') &&
     ["ArrowRight", "ArrowLeft", "Home", "End"].includes(event.key)
   ) {
     event.preventDefault();
-    const tabs = [...document.querySelectorAll(".tab")];
+    const group = event.target.closest('[role="tablist"]');
+    const tabs = [...group.querySelectorAll('[role="tab"]')];
+    const selector = group.classList.contains("status-tabs") ? ".status-tabs" : ".tabs";
     const index = tabs.indexOf(event.target);
     const next =
       event.key === "Home"
@@ -1288,7 +1396,7 @@ document.addEventListener("keydown", (event) => {
           : (index + (event.key === "ArrowRight" ? 1 : -1) + tabs.length) %
             tabs.length;
     tabs[next].click();
-    document.querySelectorAll(".tab")[next]?.focus();
+    document.querySelectorAll(`${selector} [role="tab"]`)[next]?.focus({ preventScroll: true });
   }
 });
 function localSources() {

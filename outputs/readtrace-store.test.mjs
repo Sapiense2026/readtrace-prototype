@@ -53,11 +53,12 @@ test("非公開記録は本人の棚にのみ存在し、別ユーザーの棚�
   assert.ok(!store.visible("shiori", "haru").some((r) => r.id === "r18"));
   assert.equal(visibleTo(store.get("r8", "shiori"), "kenta"), false);
 });
-test("完了時は一言が必要だが、評価・長文・完了日は任意", () => {
+test("読了だけ先に保存し、感想・評価・完了日は後から記録できる", () => {
   const { store } = fixture();
   const r = { ...draft(), status: "done" };
-  assert.throws(() => store.save(r, "shiori"), /一言/);
-  const saved = store.save({ ...r, impression: "面白かった" }, "shiori");
+  const pending = store.save(r, "shiori");
+  assert.equal(pending.impression, null);
+  const saved = store.save({ ...pending, impression: "面白かった" }, "shiori");
   assert.equal(saved.rating, null);
   assert.deepEqual(saved.axisRatings, {});
   assert.equal(saved.review, "");

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { impressionLength, impressionError, ratingSummary, completionLabel, localDate, impressionState } from "./readtrace-record.mjs";
+import { impressionLength, impressionError, ratingSummary, completionLabel, localDate, impressionState, completionState } from "./readtrace-record.mjs";
 import { createStore, validateRecord } from "./readtrace-store.mjs";
 
 const draft = { work: { id: "fixture", type: "movie", title: "記録テスト" }, status: "done", rating: null, visibility: "private", review: "詳しい感想", impression: "余韻が残った" };
@@ -39,13 +39,25 @@ test("legacy edit, status transition, and reload preserve private records and no
   assert.equal(legacy.review, original.review);
   assert.equal(legacy.rating, original.rating);
   assert.deepEqual(legacy.axisRatings, {});
-  const want = store.save({ ...draft, status: "want", impression: null }, "shiori");
-  assert.throws(() => store.save({ ...want, status: "done" }, "shiori"), /一言/);
+  const want = store.save({ ...draft, status: "want", impression: null, review: "" }, "shiori");
+  const pending = store.save({ ...want, status: "done" }, "shiori");
+  assert.equal(completionState(pending), "pending");
   const done = store.save({ ...want, ...draft, completedAt: "2024-02-29", axisRatings: { afterglow: 4.5 } }, "shiori");
   const restored = createStore(storage);
   assert.equal(restored.get(done.id, "haru"), undefined);
   assert.deepEqual(restored.get(done.id, "shiori"), done);
   assert.equal(done.createdAt, want.createdAt);
+  assert.equal(completionState(done), "recorded");
+});
+test("読了の感想未記録と記録済みは、旧感想を残したまま分類する", () => {
+  for (const type of ["book", "movie"]) {
+    const record = { work: { type }, status: "done", rating: 5, axisRatings: { afterglow: 5 } };
+    assert.equal(completionState(record), "pending");
+    assert.equal(completionState({ ...record, impression: "　 " }), "pending");
+    assert.equal(completionState({ ...record, impression: "余韻" }), "recorded");
+    assert.equal(completionState({ ...record, review: "以前の詳しい感想", spoiler: true }), "recorded");
+    assert.equal(completionState({ ...record, status: "want", review: "メモ" }), "");
+  }
 });
 test("local persistence failures roll back in-memory record changes", () => {
   const store = createStore({ getItem: () => null, setItem: () => { throw new Error("storage full"); } });

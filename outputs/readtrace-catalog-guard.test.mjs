@@ -22,6 +22,31 @@ const request = (query = "こころ", extra = {}, headers = {}) => new Request("
   method: "POST", headers: { apikey: "public", "Content-Type": "application/json", ...headers }, body: JSON.stringify({ query, ...extra }),
 });
 
+test("streamed search delivers the first provider before a slower provider completes, with one search allowance", async () => {
+  const memory = memoryRpc();
+  let release;
+  const ndl = new Promise(resolve => { release = resolve; });
+  const handler = createCatalogHandler({ url: "https://example.supabase.co", serviceKey: "secret", clientKey: "public", rpc: memory.rpc, parseXml: JSON.parse, fetcher: async url => {
+    if (String(url).includes("ndlsearch")) { await ndl; return new Response(JSON.stringify({ rss: { channel: { item: [{ title: "こころ", creator: "夏目漱石" }] } } })); }
+    return new Response(JSON.stringify({ docs: [{ key: "/works/first", title: "先に届いた本" }], numFound: 1 }));
+  } });
+  const response = await handler(request("こころ", {}, { Accept: "application/x-ndjson" }));
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("content-type"), /ndjson/);
+  const reader = response.body.getReader();
+  const first = JSON.parse(new TextDecoder().decode((await reader.read()).value).trim());
+  assert.equal(first.type, "progress");
+  assert.equal(first.result.items[0].title, "先に届いた本");
+  release();
+  let rest = "";
+  for (;;) { const chunk = await reader.read(); if (chunk.done) break; rest += new TextDecoder().decode(chunk.value); }
+  const last = JSON.parse(rest.trim().split("\n").at(-1));
+  assert.equal(last.type, "result");
+  assert.equal(last.result.items.length, 2);
+  assert.equal(memory.calls.filter(call => call.name === "readtrace_catalog_gate").length, 1);
+  assert.equal(last.result.cache.googleTtl, null);
+});
+
 test("shared cache respects upstream private/no-store/no-cache and Google header lifetime", () => {
   for (const directive of ["private, max-age=3600", "no-store", "no-cache", "max-age=0"]) assert.equal(sharedTtl(new Headers({ "cache-control": directive }), "google"), 0);
   assert.equal(sharedTtl(new Headers(), "google"), 0);
