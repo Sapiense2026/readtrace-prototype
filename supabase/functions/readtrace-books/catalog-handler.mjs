@@ -2,7 +2,7 @@ import { createBookProvider, canonicalIsbn } from "./books.mjs";
 import { CatalogError, createCatalogRpc, createCatalogTransport, digest } from "./catalog-guard.mjs";
 
 const origins = new Set([
-  "https://yuumaokamori015710-droid.github.io",
+  "https://sapiense2026.github.io",
   ...[8011, 8012, 8013].flatMap(port => [`http://127.0.0.1:${port}`, `http://localhost:${port}`]),
 ]);
 
@@ -41,7 +41,7 @@ export function createCatalogHandler({ url, serviceKey, clientKey, googleKey, pa
     const origin = request.headers.get("origin");
     const headers = {
       "Content-Type": "application/json; charset=utf-8", "Cache-Control": "no-store", Vary: "Origin",
-      "Access-Control-Allow-Origin": origin && origins.has(origin) ? origin : "https://yuumaokamori015710-droid.github.io",
+      "Access-Control-Allow-Origin": origin && origins.has(origin) ? origin : "https://sapiense2026.github.io",
       "Access-Control-Allow-Headers": "content-type, apikey, authorization, x-client-info",
       "Access-Control-Allow-Methods": "POST, OPTIONS", "Access-Control-Expose-Headers": "Retry-After",
     };

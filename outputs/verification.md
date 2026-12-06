@@ -71,7 +71,7 @@ The earlier mock-only statements describe the previous release, not the newly de
 ### Deployment
 
 - Source commit: `bd3d485` pushed to `main`. Static frontend commit: `3e284be` pushed to `gh-pages`. GitHub Actions Pages run `42220511413` completed successfully.
-- Public release URL: `https://yuumaokamori015710-droid.github.io/readtrace-prototype/reading-prototype.html?release=20261106-catalog`.
+- Public release URL: `https://sapiense2026.github.io/readtrace-prototype/reading-prototype.html?release=20261106-catalog`.
 - Public browser: an empty guest shelf opens, Japanese title search `吾輩は猫である` returns 26 real Open Library/NDL results, bibliographic detail opens, and adding a reading/unrated book works. Captured search proof in ignored `outputs/qa/public-live-search.png`; it includes one loaded actual cover and graceful fallbacks for others.
 - Reload restored that public guest record; the test-created record was then removed through the UI. Public movie search `インターステラー` returned two real Wikidata film entities. No JavaScript warnings/errors appeared in the captured public check. A cloud-marked shared URL also correctly refuses demo/guest sessions on the local build; its real OAuth return remains a unit-test-only check until owner setup.
 - Rechecked production Auth settings after deployment: `external.google` remains false. Deploy success is not Google authentication completion.
@@ -199,7 +199,7 @@ This section supersedes the earlier pending-Google statements. It does not claim
 - Each own record has a next-step command and a direct status selector. The normal book flow is want -> reading -> done -> write a review; movies use the equivalent flow. Completion is saved before its optional review/rating, with separate pending-review and recorded groups. Existing detailed reviews count as recorded. Status corrections preserve existing dates, privacy and text; new starts/completions fill only missing dates.
 - Applied `allow_completed_works_pending_review`, dropping only the obsolete completion-content check. Read-only production inspection confirmed the check is absent, record RLS remains enabled, and four record policies remain. No account, record, policy, grant, secret or paid setting was changed by verification. Existing user activity continued during implementation, so an unchanged row-count/checksum is not claimed.
 - Book search now offers separate title and author fields, ISBN and keyword modes, composition-aware 300ms debounce and no blank automatic search. NDL/Open Library requests run concurrently, with Google only when both have no usable books. NDJSON streams display the first provider's usable matches while the other finishes. Authentication, shared quotas and provider cache permissions remain; only final responses enter the client cache.
-- Source implementation `a12de79`; Pages `0743344`; [Pages Actions run 46272695084](https://github.com/yuumaokamori015710-droid/readtrace-prototype/actions/runs/46272695084) succeeded. Published seven scoped assets, preserving auth configuration, icons, contact features and other assets. Catalog Edge Function version 17 is ACTIVE.
+- Source implementation `a12de79`; Pages `0743344`; [Pages Actions run 46272695084](https://github.com/Sapiense2026/readtrace-prototype/actions/runs/46272695084) succeeded. Published seven scoped assets, preserving auth configuration, icons, contact features and other assets. Catalog Edge Function version 17 is ACTIVE.
 
 ### Verification
 
