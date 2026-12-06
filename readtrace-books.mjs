@@ -111,7 +111,7 @@ export function createBookProvider({ fetcher = fetch, parseXml, googleKey = "", 
     if (signal?.aborted) controller.abort();
     const timeout = setTimeout(cancel, 11000);
     try {
-      const response = await fetcher(url, { signal: controller.signal, headers: { Accept: format === "json" ? "application/json" : "application/xml", ...(url.hostname === "www.wikidata.org" ? { "Api-User-Agent": "ReadTrace/1.0 (https://github.com/yuumaokamori015710-droid/readtrace-prototype)" } : {}) } });
+      const response = await fetcher(url, { signal: controller.signal, headers: { Accept: format === "json" ? "application/json" : "application/xml", ...(url.hostname === "www.wikidata.org" ? { "Api-User-Agent": "ReadTrace/1.0 (https://github.com/Sapiense2026/readtrace-prototype)" } : {}) } });
       if (!response.ok) { const error = new Error(`HTTP ${response.status}`); error.status = response.status; throw error; }
       return format === "json" ? await response.json() : parseXml(await response.text());
     } finally { clearTimeout(timeout); signal?.removeEventListener("abort", cancel); }
